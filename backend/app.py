@@ -1,5 +1,37 @@
 import os
+import sys
 import tempfile
+from dotenv import load_dotenv
+
+# Safe stdout/stderr wrapper to prevent OSError: [Errno 22] when stdout pipe is closed/unbuffered in background
+class SafeStream:
+    def __init__(self, original_stream):
+        self.original_stream = original_stream
+
+    def write(self, data):
+        try:
+            if self.original_stream:
+                self.original_stream.write(data)
+        except OSError as e:
+            if e.errno != 22:
+                raise
+
+    def flush(self):
+        try:
+            if self.original_stream:
+                self.original_stream.flush()
+        except OSError:
+            pass
+
+    def __getattr__(self, attr):
+        return getattr(self.original_stream, attr)
+
+sys.stdout = SafeStream(sys.stdout)
+sys.stderr = SafeStream(sys.stderr)
+
+# Load .env variables (including HF_HOME and GROQ_API_KEY) before imports
+load_dotenv()
+
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
@@ -14,12 +46,14 @@ from services.script_detector import ScriptDetectionService
 from utils.image_utils import validate_image
 from utils.text_utils import clean_text
 from processors.cuneiform_processor import CuneiformProcessor
+from utils.gpu_diagnostics import log_gpu_info
 
 # Initialize Flask app
 app = Flask(__name__)
 CORS(app)
 
 # Global components
+import threading
 config = Config()
 groq_client = None
 clip_classifier = None
@@ -27,6 +61,16 @@ hf_models = None
 script_detector = None
 cuneiform_processor = None
 references = {}
+
+# Live model preloading status tracking
+model_status = {
+    "status": "loading",
+    "groq": "pending",
+    "clip": "pending",
+    "translator": "pending",
+    "cuneiform": "pending",
+    "script_detector": "pending"
+}
 
 
 def load_references():
@@ -62,42 +106,77 @@ def load_references():
         }
 
 
-def initialize_models():
-    """Initialize all AI models and services"""
-    global groq_client, clip_classifier, hf_models, script_detector, cuneiform_processor
-    
-    print("[INFO] Initializing models...")
-    
-    # Initialize clients
-    groq_client = GroqClient()
-    clip_classifier = CLIPClassifier()
-    hf_models = HuggingFaceModels()
-    
-    # Load references
-    load_references()
-    
-    # Initialize cuneiform processor
+def initialize_models_async():
+    """Load models sequentially in the background to prevent blocking Flask startup"""
+    global groq_client, clip_classifier, hf_models, script_detector, cuneiform_processor, model_status
     try:
-        print("[INFO] Initializing cuneiform processor...")
-        cuneiform_processor = CuneiformProcessor(
+        print("[INFO] Background model preloading thread started...")
+        
+        # Log GPU Diagnostics
+        log_gpu_info()
+        
+        # Load references first
+        load_references()
+        
+        # Groq
+        model_status["groq"] = "loading"
+        groq_client = GroqClient()
+        model_status["groq"] = "ready" if groq_client.is_available() else "unavailable"
+        print(f"[INFO] Groq client initialization complete: {model_status['groq']}")
+        
+        # CLIP
+        model_status["clip"] = "loading"
+        clip_classifier = CLIPClassifier()
+        model_status["clip"] = "ready" if (clip_classifier and clip_classifier.pipeline is not None) else "failed"
+        print(f"[INFO] CLIP classifier initialization complete: {model_status['clip']}")
+        
+        # HF Translator
+        model_status["translator"] = "loading"
+        hf_models = HuggingFaceModels()
+        model_status["translator"] = "ready" if (hf_models and hf_models.get_translator() is not None) else "failed"
+        print(f"[INFO] Hugging Face models initialization complete: {model_status['translator']}")
+        
+        # Cuneiform Processor
+        model_status["cuneiform"] = "loading"
+        try:
+            print("[INFO] Initializing cuneiform processor...")
+            cuneiform_processor = CuneiformProcessor(
+                groq_client=groq_client,
+                references=references,
+                clip_classifier=clip_classifier
+            )
+            model_status["cuneiform"] = "ready" if cuneiform_processor.cuneiform_available else "unavailable"
+        except Exception as e:
+            print(f"[ERROR] Failed to initialize cuneiform processor: {e}")
+            model_status["cuneiform"] = "failed"
+            cuneiform_processor = None
+        print(f"[INFO] Cuneiform processor initialization complete: {model_status['cuneiform']}")
+        
+        # Script Detection Service
+        model_status["script_detector"] = "loading"
+        script_detector = ScriptDetectionService(
             groq_client=groq_client,
             references=references,
-            clip_classifier=clip_classifier
+            clip_classifier=clip_classifier,
+            translator_pipe=hf_models.get_translator(),
+            cuneiform_processor=cuneiform_processor
         )
-        print("[INFO] Cuneiform processor initialized successfully")
+        model_status["script_detector"] = "ready"
+        print(f"[INFO] Script detection service initialization complete: {model_status['script_detector']}")
+        
+        model_status["status"] = "ready"
+        print("[SUCCESS] All models initialized successfully in the background")
+        
     except Exception as e:
-        print(f"[ERROR] Failed to initialize cuneiform processor: {e}")
-        cuneiform_processor = None
-    
-    # Initialize script detection service
-    script_detector = ScriptDetectionService(
-        groq_client=groq_client,
-        references=references,
-        clip_classifier=clip_classifier,
-        translator_pipe=hf_models.get_translator()
-    )
-    
-    print("[INFO] Models initialized successfully")
+        model_status["status"] = "failed"
+        print(f"[ERROR] Critical failure in background model initialization: {e}")
+
+
+def initialize_models():
+    """Spawn background thread to load models"""
+    print("[INFO] Spawning background thread for model initialization...")
+    model_status["status"] = "loading"
+    threading.Thread(target=initialize_models_async, daemon=True).start()
 
 
 @app.route('/analyze', methods=['POST'])
@@ -106,6 +185,14 @@ def analyze():
     tmp_path = None
     
     try:
+        # Check if models are fully loaded
+        if model_status["status"] != "ready":
+            return jsonify({
+                "error": "Models are still loading in the background. Please try again in a few moments.",
+                "status": "loading",
+                "models_status": model_status
+            }), 503
+
         # Validate request
         if 'image' not in request.files:
             return jsonify({"error": "No image uploaded"}), 400
@@ -231,15 +318,16 @@ def analyze():
                     "ocr_method": "ancient_greek_ocr" if validation.get('quality_score', 0) > 0.7 else "standard_greek_ocr"
                 }
             
-            # Add enhanced validation info for Latin
             elif script_type == 'latin':
                 response_data["validation"] = {
                     "quality_score": validation.get('quality_score', 0.0),
                     "latin_ratio": validation.get('latin_ratio', 0.0),
-                    "trocr_used": validation.get('trocr_used', False),
+                    "trocr_used": validation.get('tridis_used', False) or (validation.get('ocr_method') in ['trocr-base-latin', 'tridis_HTR']),
                     "char_analysis": processed_result.get('char_analysis', {}),
-                    "ocr_method": "medieval_trocr" if validation.get('trocr_used') else "standard_latin_ocr"
+                    "ocr_method": validation.get('ocr_method', 'standard_latin_ocr'),
+                    "writing_style": validation.get('writing_style', 'cursive')
                 }
+
             
             return jsonify(response_data)
         
@@ -268,17 +356,58 @@ def analyze():
                 pass
 
 
+@app.route('/chat', methods=['POST'])
+def chat():
+    """Chatbot endpoint for manuscript queries and general dialogue"""
+    try:
+        data = request.get_json() or {}
+        message = data.get("message", "")
+        history = data.get("history", [])
+        context = data.get("context", "")
+        
+        if not message:
+            return jsonify({"error": "Message is required"}), 400
+            
+        system_prompt = (
+            "You are DecipherAI's helpful historical assistant. You are an expert paleographer and historian.\n"
+            "Answer the user's questions about ancient scripts, translations, and history in a helpful, "
+            "academic yet accessible manner. Cite historical sources when appropriate."
+        )
+        if context:
+            system_prompt += f"\n\nHere is the context of the current manuscript translation:\n{context}"
+            
+        if not groq_client or not groq_client.is_available():
+            reply = (
+                f"Thank you for your question: '{message}'. I'm currently running in offline fallback mode "
+                f"because the Groq API key is not set. Once configured, I will be able to answer all your "
+                f"scholarly questions about the translated scripts, historical context, and paleography in real time!"
+            )
+        else:
+            prompt = ""
+            for turn in history[-5:]:
+                role = turn.get("role", "user")
+                content = turn.get("content", "")
+                prompt += f"{role.upper()}: {content}\n"
+            prompt += f"USER: {message}\nASSISTANT:"
+            
+            reply = groq_client.generate_response(
+                system_prompt=system_prompt,
+                user_prompt=prompt,
+                max_tokens=500
+            ) or "I'm sorry, I encountered an error generating a response."
+            
+        return jsonify({"reply": reply})
+    except Exception as e:
+        print(f"[ERROR] Chat failed: {e}")
+        return jsonify({"error": "Failed to process chat message"}), 500
+
+
 @app.route('/health', methods=['GET'])
 def health_check():
-    """Health check endpoint"""
+    """Health check endpoint returning real-time load status"""
     return jsonify({
-        "status": "healthy",
-        "models_loaded": {
-            "groq": groq_client.is_available() if groq_client else False,
-            "clip": clip_classifier.pipeline is not None if clip_classifier else False,
-            "translator": hf_models.get_translator() is not None if hf_models else False,
-            "cuneiform": cuneiform_processor.cuneiform_available if cuneiform_processor else False
-        }
+        "status": "healthy" if model_status["status"] == "ready" else "initializing",
+        "models_status": model_status
     })
 
 
@@ -307,12 +436,15 @@ def info():
 if __name__ == "__main__":
     print("[INIT] Starting Ancient Script Recognition System...")
     
-    # Initialize all models
-    initialize_models()
-    
     # Start Flask app
     port = int(os.getenv("PORT", 5000))
-    debug = os.getenv("DEBUG", "True").lower() == "true"
+    debug = os.getenv("DEBUG", "False").lower() == "true"
     
+    # Initialize all models (only in child process if debug mode is on to avoid duplicate threads)
+    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        initialize_models()
+    else:
+        print("[INFO] Reloader active. Model initialization deferred to child process.")
+        
     print(f"[INFO] Starting server on port {port}")
     app.run(host="0.0.0.0", port=port, debug=debug)
