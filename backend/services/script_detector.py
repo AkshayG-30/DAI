@@ -6,20 +6,24 @@ from .groq_vision_classifier import GroqVisionScriptClassifier
 
 
 class ScriptDetectionService:
-    def __init__(self, groq_client, references, clip_classifier, translator_pipe):
+    def __init__(self, groq_client, references, clip_classifier, translator_pipe, cuneiform_processor=None):
         # Initialize processors including cuneiform
         self.egyptian_processor = EgyptianProcessor(groq_client, references, clip_classifier, translator_pipe)
         self.greek_processor = GreekProcessor(groq_client, references, clip_classifier)
         self.latin_processor = LatinProcessor(groq_client, references, clip_classifier)
         
-        # Initialize cuneiform processor
-        try:
-            print("[INFO] Initializing cuneiform processor in detection service...")
-            self.cuneiform_processor = CuneiformProcessor(groq_client, references, clip_classifier)
-            print("[INFO] Cuneiform processor initialized successfully")
-        except Exception as e:
-            print(f"[WARN] Failed to initialize cuneiform processor: {e}")
-            self.cuneiform_processor = None
+        # Initialize cuneiform processor or use the shared instance
+        if cuneiform_processor:
+            self.cuneiform_processor = cuneiform_processor
+            print("[INFO] Cuneiform processor shared from global app instance")
+        else:
+            try:
+                print("[INFO] Initializing cuneiform processor in detection service...")
+                self.cuneiform_processor = CuneiformProcessor(groq_client, references, clip_classifier)
+                print("[INFO] Cuneiform processor initialized successfully")
+            except Exception as e:
+                print(f"[WARN] Failed to initialize cuneiform processor: {e}")
+                self.cuneiform_processor = None
         
         # FIXED: Get API key from groq_client with multiple fallback options
         api_key = None
@@ -36,12 +40,21 @@ class ScriptDetectionService:
             except:
                 import os
                 api_key = os.getenv('GROQ_API_KEY')
+
+        # Initialize Groq Vision script classifier if API key is present
+        if api_key:
+            try:
+                self.vision_classifier = GroqVisionScriptClassifier(api_key)
+                print("[INFO] Groq Vision Script Detection Service initialized")
+            except Exception as e:
+                print(f"[WARN] Failed to initialize Groq Vision script classifier: {e}")
+                self.vision_classifier = None
+        else:
+            print("[WARN] GROQ_API_KEY not found! Groq Vision classifier disabled. Falling back to zero-shot CLIP classifier.")
+            self.vision_classifier = None
         
-        if not api_key:
-            raise ValueError("GROQ_API_KEY not found! Check your configuration.")
-        
-        # Initialize Groq Vision script classifier
-        self.vision_classifier = GroqVisionScriptClassifier(api_key)
+        # Keep track of clip_classifier
+        self.clip_classifier = clip_classifier
         
         # Enhanced processor mapping with cuneiform
         self.processors = {
@@ -51,19 +64,41 @@ class ScriptDetectionService:
             'cuneiform': self.cuneiform_processor
         }
         
-        print("[INFO] Groq Vision Script Detection Service initialized")
         if self.cuneiform_processor:
             print("[INFO] Cuneiform support: ENABLED (praeclarum/cuneiform model)")
         else:
             print("[WARN] Cuneiform support: DISABLED (processor initialization failed)")
     
     def detect_and_process(self, image_path):
-        """Enhanced detection with cuneiform support - uses Groq Vision"""
+        """Enhanced detection with cuneiform support - uses Groq Vision with CLIP fallback"""
         try:
-            # Step 1: Get script classification from Groq Vision
-            script_type = self.vision_classifier.classify_script(image_path)
+            # Step 1: Get script classification from Groq Vision or CLIP
+            script_type = "unknown"
+            classification_method = "unknown"
+            classification_confidence = 0.0
             
-            print(f"[INFO] Groq Vision final classification: {script_type}")
+            if self.vision_classifier:
+                try:
+                    script_type = self.vision_classifier.classify_script(image_path)
+                    classification_method = 'groq_vision'
+                    classification_confidence = 0.95
+                except Exception as e:
+                    print(f"[WARN] Groq Vision classification failed: {e}. Falling back to CLIP.")
+            
+            if script_type == "unknown" or not self.vision_classifier:
+                from PIL import Image
+                try:
+                    img = Image.open(image_path)
+                    script_type, classification_confidence = self.clip_classifier.classify_script_type(img)
+                    classification_method = 'clip_zero_shot'
+                    print(f"[INFO] CLIP fallback classification: {script_type} (conf={classification_confidence:.3f})")
+                except Exception as ce:
+                    print(f"[ERROR] CLIP fallback classification failed: {ce}")
+                    script_type = "egyptian"  # default fallback
+                    classification_method = "default_fallback"
+                    classification_confidence = 0.5
+            
+            print(f"[INFO] Final classification routed: {script_type} via {classification_method}")
             
             # Step 2: Route to appropriate processor including cuneiform
             if script_type == "egyptian":
@@ -103,8 +138,8 @@ class ScriptDetectionService:
             # Step 3: Return result with classification metadata
             if result:
                 result['vision_classification'] = script_type
-                result['classification_method'] = 'groq_vision'
-                result['classification_confidence'] = 0.95
+                result['classification_method'] = classification_method
+                result['classification_confidence'] = classification_confidence
                 print(f"[INFO] {script_type.title()} processing completed successfully")
                 return result
             else:
@@ -112,7 +147,7 @@ class ScriptDetectionService:
                 return None
             
         except Exception as e:
-            print(f"[ERROR] Groq Vision processing failed: {e}")
+            print(f"[ERROR] Classification and processing failed: {e}")
             import traceback
             traceback.print_exc()
             return None

@@ -3,15 +3,62 @@ import re
 import os
 import cv2
 import numpy as np
+import torch
 from PIL import Image
 from .base_processor import BaseScriptProcessor
 from utils.text_utils import is_gibberish
+
+BACKEND_MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
+GREEK_TROCR_MODEL_DIR = os.path.join(BACKEND_MODELS_DIR, "greek_trocr")
 
 class GreekProcessor(BaseScriptProcessor):
     def __init__(self, groq_client, references, clip_classifier):
         super().__init__(groq_client, references, clip_classifier)
         self.clip_classifier = clip_classifier
         self.setup_ancient_greek_ocr()
+        
+        self.trocr_model = None
+        self.trocr_processor = None
+        self.trocr_available = False
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # Register for dynamic VRAM management
+        from utils.gpu_diagnostics import register_processor
+        register_processor("greek", self)
+
+    def setup_greek_trocr(self):
+        """Setup TrOCR model — BEST for ancient Greek manuscripts"""
+        try:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("greek")
+            
+            print("[INFO] Lazily loading TrOCR model for ancient Greek...")
+            from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+            import torch
+            
+            self.trocr_processor = TrOCRProcessor.from_pretrained(
+                'rithwikn/trocr_greek_combined',
+                cache_dir=GREEK_TROCR_MODEL_DIR,
+                local_files_only=False
+            )
+            self.trocr_model = VisionEncoderDecoderModel.from_pretrained(
+                'rithwikn/trocr_greek_combined',
+                cache_dir=GREEK_TROCR_MODEL_DIR,
+                local_files_only=False
+            )
+            
+            self.trocr_model.to(self.device)
+            self.trocr_model.eval()  # Put in evaluation mode
+            
+            from utils.gpu_diagnostics import log_model_device
+            log_model_device("Greek TrOCR", self.device)
+            
+            self.trocr_available = True
+            print(f"[INFO] Ancient Greek TrOCR loaded successfully on {self.device}")
+            
+        except Exception as e:
+            print(f"[ERROR] Ancient Greek TrOCR failed to load: {e}")
+            self.trocr_available = False
     
     def setup_ancient_greek_ocr(self):
         """Setup Ancient Greek OCR with specialized tessdata"""
@@ -30,11 +77,12 @@ class GreekProcessor(BaseScriptProcessor):
     def detect_script(self, image_path):
         """Simplified detection - Groq Vision handles main classification"""
         try:
-            # Check if Ancient Greek OCR is available
-            grc_file = os.path.join(self.ancient_greek_tessdata, "grc.traineddata")
-            if not os.path.exists(grc_file):
-                print("[INFO] Ancient Greek OCR not available")
-                return False, 0.5
+            if not getattr(self, 'trocr_available', False):
+                # Check if Ancient Greek OCR is available as fallback
+                grc_file = os.path.join(self.ancient_greek_tessdata, "grc.traineddata")
+                if not os.path.exists(grc_file):
+                    print("[INFO] Greek processor not available (neither TrOCR nor Tesseract)")
+                    return False, 0.5
             
             # If called by Groq Vision classification, accept with high confidence
             print("[INFO] Greek processor activated by Groq Vision (Llama-4-Scout)")
@@ -66,20 +114,30 @@ class GreekProcessor(BaseScriptProcessor):
             return False
     
     def extract_text(self, image_path):
-        """Enhanced Greek text extraction with Ancient Greek OCR"""
+        """Enhanced Greek text extraction with TrOCR primary, Tesseract fallback"""
         try:
             image = Image.open(image_path)
             
-            # Quick pre-check: if CLIP strongly suggests Latin, skip Greek OCR
-            try:
-                label, score = self.clip_classifier.classify_script_type(image)
-                if label and "latin" in label.lower() and score > 0.7:
-                    print("[INFO] CLIP suggests Latin script, skipping Greek OCR")
-                    return ""
-            except Exception:
-                pass
+            # Ensure the Greek TrOCR model is loaded dynamically
+            if self.trocr_model is None:
+                self.setup_greek_trocr()
+            else:
+                from utils.gpu_diagnostics import reclaim_vram_for
+                reclaim_vram_for("greek")
+                if str(next(self.trocr_model.parameters()).device) != str(self.device):
+                    print(f"[VRAM MANAGER] Activating Greek TrOCR model on {self.device}...")
+                    self.trocr_model.to(self.device)
             
-            # Method 1: Ancient Greek OCR (if available and safe)
+            # Method 1: Ancient Greek TrOCR (if available)
+            if getattr(self, 'trocr_available', False) and self.trocr_model is not None:
+                print("[INFO] Attempting Ancient Greek extraction with TrOCR...")
+                trocr_text = self._extract_with_trocr(image_path)
+                if trocr_text and self._validate_greek_text(trocr_text):
+                    print("[INFO] Using Ancient Greek TrOCR result")
+                    return trocr_text
+                print("[WARN] TrOCR extraction returned poor quality result, trying Tesseract fallback...")
+
+            # Method 2: Ancient Greek OCR (if available and safe)
             grc_file = os.path.join(self.ancient_greek_tessdata, "grc.traineddata")
             if os.path.exists(grc_file):
                 ancient_greek_text = self._extract_with_ancient_greek_ocr(image)
@@ -87,18 +145,87 @@ class GreekProcessor(BaseScriptProcessor):
                     print("[INFO] Using Ancient Greek OCR result")
                     return ancient_greek_text
             
-            # Method 2: Standard Greek OCR
+            # Method 3: Standard Greek OCR
             standard_greek_text = self._extract_with_standard_greek_ocr(image)
             if standard_greek_text and self._validate_greek_text(standard_greek_text):
                 print("[INFO] Using standard Greek OCR result")
                 return standard_greek_text
             
-            # Method 3: Final validation - if no good Greek text found, return empty
+            # Method 4: Layout-aware line segment fallback
+            print("[INFO] Trying layout-aware Greek segmentation fallback...")
+            layout_aware_greek_text = self._extract_layout_aware_ocr(image_path)
+            if layout_aware_greek_text and self._validate_greek_text(layout_aware_greek_text):
+                print("[INFO] Using layout-aware Greek OCR result")
+                return layout_aware_greek_text
+            
+            # Method 5: Final validation - if no good Greek text found, return empty
             print("[INFO] No valid Greek text detected")
             return ""
         
         except Exception as e:
             print(f"[ERROR] Greek text extraction failed: {e}")
+            return ""
+
+    def _extract_with_trocr(self, image_path):
+        """Extract text using TrOCR Ancient Greek model line-by-line"""
+        if self.trocr_model is None:
+            self.setup_greek_trocr()
+        else:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("greek")
+            if str(next(self.trocr_model.parameters()).device) != str(self.device):
+                print(f"[VRAM MANAGER] Activating Greek TrOCR model on {self.device}...")
+                self.trocr_model.to(self.device)
+                
+        if not getattr(self, 'trocr_available', False) or self.trocr_model is None:
+            return ""
+            
+        try:
+            import torch
+            from PIL import Image
+            print("[INFO] Segmenting layout for Greek TrOCR...")
+            layout = self.layout_parser.analyze_layout(image_path)
+            crops = self.layout_parser.crop_lines(image_path, layout)
+            
+            # Fallback to whole image if no crops detected
+            if not crops:
+                print("[WARN] No line crops found, processing full image with TrOCR")
+                crops = [Image.open(image_path).convert("RGB")]
+            
+            line_texts = []
+            print(f"[INFO] Running Ancient Greek TrOCR inference on {len(crops)} crops...")
+            for idx, crop in enumerate(crops):
+                # Ensure RGB mode for TrOCR
+                crop_rgb = crop.convert("RGB")
+                
+                pixel_values = self.trocr_processor(
+                    images=crop_rgb, 
+                    return_tensors="pt"
+                ).pixel_values.to(self.device)
+                
+                with torch.inference_mode():
+                    generated_ids = self.trocr_model.generate(
+                        pixel_values,
+                        max_length=256,
+                        num_beams=4,
+                        early_stopping=True,
+                        repetition_penalty=1.2
+                    )
+                
+                text = self.trocr_processor.batch_decode(
+                    generated_ids, 
+                    skip_special_tokens=True
+                )[0]
+                
+                if text.strip():
+                    line_texts.append(text.strip())
+            
+            full_text = "\n".join(line_texts)
+            print(f"[SUCCESS] TrOCR extracted {len(line_texts)} lines from Greek image")
+            return full_text
+            
+        except Exception as e:
+            print(f"[ERROR] Greek TrOCR extraction failed: {e}")
             return ""
 
     
@@ -143,6 +270,68 @@ class GreekProcessor(BaseScriptProcessor):
             # Make sure to restore tessdata path even on error
             if 'original_tessdata' in locals() and original_tessdata:
                 os.environ["TESSDATA_PREFIX"] = original_tessdata
+            return ""
+
+    def _extract_layout_aware_ocr(self, image_path):
+        """Extract text by segmenting the page layout into lines first for improved readability order"""
+        try:
+            import pytesseract
+            print("[INFO] Running layout-aware line segmentation for Greek...")
+            layout = self.layout_parser.analyze_layout(image_path)
+            crops = self.layout_parser.crop_lines(image_path, layout)
+            
+            if not crops:
+                print("[WARN] Layout parser returned no line crops for Greek")
+                return ""
+                
+            print(f"[INFO] Layout-aware Greek line parser cropped {len(crops)} lines")
+            line_texts = []
+            
+            # Try to use Ancient Greek first
+            grc_file = os.path.join(self.ancient_greek_tessdata, "grc.traineddata")
+            use_grc = os.path.exists(grc_file)
+            
+            # Save original TESSDATA_PREFIX
+            original_tessdata = os.environ.get("TESSDATA_PREFIX", "")
+            if use_grc:
+                clean_path = str(self.ancient_greek_tessdata).replace('"', '')
+                os.environ["TESSDATA_PREFIX"] = clean_path
+            
+            try:
+                for idx, crop in enumerate(crops):
+                    # Enhance line crop for OCR
+                    crop_cv = cv2.cvtColor(np.array(crop), cv2.COLOR_RGB2BGR)
+                    gray = cv2.cvtColor(crop_cv, cv2.COLOR_BGR2GRAY)
+                    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4,4))
+                    enhanced = clahe.apply(gray)
+                    crop_pil = Image.fromarray(enhanced)
+                    
+                    config = '--oem 3 --psm 7'
+                    text = ""
+                    
+                    if use_grc:
+                        text = pytesseract.image_to_string(
+                            crop_pil,
+                            lang='grc',
+                            config=config
+                        ).strip()
+                        
+                    if not text:
+                        text = pytesseract.image_to_string(
+                            crop_pil,
+                            lang='ell',
+                            config=config
+                        ).strip()
+                        
+                    if text:
+                        line_texts.append(text)
+            finally:
+                if use_grc and original_tessdata:
+                    os.environ["TESSDATA_PREFIX"] = original_tessdata
+            
+            return "\n".join(line_texts)
+        except Exception as e:
+            print(f"[WARN] Layout aware Greek OCR failed: {e}")
             return ""
 
     
@@ -347,12 +536,21 @@ class GreekProcessor(BaseScriptProcessor):
         # Generate Groq context
         groq_detail = self._generate_groq_context(greek_text)
         
+        # Build references - query both words and individual characters
+        query_terms = list(terms) if terms else []
+        if greek_text:
+            query_terms.extend([char for char in greek_text if char.strip()])
+        print(f"[DEBUG GREEK RAG] query_terms: {[t.encode('ascii', 'backslashreplace').decode() for t in query_terms]}")
+        refs = self.rag_service.retrieve_grounding_list(query_terms, max_results=6)
+        print(f"[DEBUG GREEK RAG] refs: {[r['term'].encode('ascii', 'backslashreplace').decode() for r in refs]}")
+        
         return {
             "uses_box": {
                 "title": "Each symbol's possible use by the Greek people",
-                "items": self._build_uses_list(greek_text)
+                "items": self._build_uses_list(terms, greek_text)
             },
-            "meaning_box": self._build_meaning_box(terms, groq_detail)
+            "meaning_box": self._build_meaning_box(terms, groq_detail),
+            "references": refs
         }
     
     def _generate_groq_context(self, greek_text):
@@ -368,37 +566,145 @@ class GreekProcessor(BaseScriptProcessor):
         )
         
         system_prompt = "You are an expert philologist of Ancient Greece. Provide concise, accurate scholarly context."
+        enriched_system_prompt = self.rag_service.enrich_prompt(system_prompt, greek_text)
         
         return self.groq_client.generate_response(
-            system_prompt=system_prompt,
+            system_prompt=enriched_system_prompt,
             user_prompt=prompt
         ) or "(context unavailable due to Groq error)"
-    
-    def _build_uses_list(self, greek_text):
-        """Build list of character uses"""
-        notes = self.references.get("greek_symbol_notes", {}) or {}
-        default_hint = self.references.get("greek_hint", 
-            "If no specific character note is found, treat as lexical marker considering diacriticals (breathing marks, accents, vowel quantity) which affect pronunciation, meaning, and grammatical function in ancient Greek texts.")
         
-        seen = set()
+    def _generate_batch_explanations(self, terms):
+        """Generate scholarly glossary definitions for Greek terms in a single batch query"""
+        if not terms or not self.groq_client or not self.groq_client.is_available():
+            return {}
+            
+        # Limit to first 15 terms to prevent token limit/truncation issues
+        terms_to_query = list(terms)[:15]
+        terms_list = ", ".join(terms_to_query)
+        
+        system_prompt = (
+            "You are an expert classicist and lexicographer of Ancient Greek. "
+            "Respond ONLY with a JSON object. Do NOT wrap values in double quotes inside the strings. "
+            "Use single quotes '...' for any internal quotes, definitions, or translations."
+        )
+        user_prompt = (
+            f"For each of the following Ancient Greek words, provide a brief, scholarly one-sentence definition, "
+            f"etymological note, or grammatical gloss:\n\n"
+            f"Words: {terms_list}\n\n"
+            f"Respond ONLY with a JSON object where the keys are the exact words and the values are the definitions.\n"
+            f"Do NOT use double quotes inside the definitions/values; use single quotes instead.\n"
+            f"Example: {{\"word1\": \"definition1\", \"word2\": \"definition2\"}}"
+        )
+        
+        try:
+            raw_response = self.groq_client.generate_response(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_tokens=2048
+            )
+            # Safe print to avoid UnicodeEncodeError in Windows command prompt
+            print(f"[INFO] Groq glossary raw response: {raw_response.encode('ascii', 'backslashreplace').decode()}")
+            
+            # Find JSON block in response
+            if "{" in raw_response and "}" in raw_response:
+                start = raw_response.find("{")
+                end = raw_response.rfind("}") + 1
+                json_str = raw_response[start:end]
+                import json
+                try:
+                    definitions = json.loads(json_str)
+                except Exception as je:
+                    print(f"[WARN] Standard JSON load failed: {je}. Attempting regex recovery...")
+                    import re
+                    definitions = {}
+                    # Matches "key": "value"
+                    pattern = re.compile(r'"([^"]+)":\s*"((?:[^"\\]|\\.)*)"')
+                    matches = pattern.findall(json_str)
+                    for k, v in matches:
+                        definitions[k] = v
+                return {k: str(v) for k, v in definitions.items()}
+        except Exception as e:
+            print(f"[WARN] Failed to generate batch Greek explanations: {e}")
+            
+        return {}
+    
+    def _build_uses_list(self, terms, greek_text):
+        """Build list of symbol/word uses using RAG and batch Groq explanations"""
+        import unicodedata
         items = []
         
-        for ch in greek_text:
-            if ch in seen or not ch.strip():
-                continue
-            seen.add(ch)
+        # 1. Get definitions for the extracted Greek words (terms)
+        if terms:
+            # Unique terms preserving order
+            unique_terms = list(dict.fromkeys(terms))
+            # Limit to top 15 terms to be concise
+            unique_terms = unique_terms[:15]
+            print(f"[INFO] Generating glossary for {len(unique_terms)} Greek terms...")
+            definitions = {}
+            missing_terms = []
             
-            if ch in notes:
-                note = notes[ch]
-            else:
-                note = default_hint
+            for term in unique_terms:
+                # Check RAG corpus (normalize search query)
+                norm_term = unicodedata.normalize('NFC', term).strip()
+                rag_matches = self.rag_service.retrieve_grounding_list([norm_term], max_results=1)
+                if rag_matches:
+                    definitions[term] = rag_matches[0]["definition"]
+                else:
+                    missing_terms.append(term)
+            
+            # Generate remaining definitions with Groq in a single batch
+            if missing_terms:
+                groq_defs = self._generate_batch_explanations(missing_terms)
+                # Normalize groq keys for matching
+                normalized_groq_defs = {}
+                for k, v in groq_defs.items():
+                    nk = unicodedata.normalize('NFC', k).strip().lower()
+                    normalized_groq_defs[nk] = v
                 
-            items.append(f"- {ch}: {note}")
+                # Assign matching definitions
+                for term in missing_terms:
+                    nt = unicodedata.normalize('NFC', term).strip().lower()
+                    if nt in normalized_groq_defs:
+                        definitions[term] = normalized_groq_defs[nt]
+                    else:
+                        # Case/accent insensitive backup match (in case Groq stripped accents)
+                        import unicodedata as ud
+                        def strip_accents(s):
+                            return "".join(c for c in ud.normalize('NFD', s) if ud.category(c) != 'Mn')
+                        
+                        stripped_t = strip_accents(nt)
+                        for gk, gv in normalized_groq_defs.items():
+                            if strip_accents(gk) == stripped_t:
+                                definitions[term] = gv
+                                break
+                
+            for term in unique_terms:
+                definition = definitions.get(term)
+                if not definition:
+                    definition = f"Ancient Greek lexical term. Characterized by specific diacritics and phonological values."
+                items.append(f"{term}: {definition}")
         
-        if not items:
-            items.append("- —: " + default_hint)
+        # 2. Add significant paleographical/character markers found in the text if they are in the references
+        notes = self.references.get("greek_symbol_notes", {}) or {}
+        seen_chars = set()
+        char_items = []
+        for ch in greek_text:
+            if ch in notes and ch not in seen_chars:
+                seen_chars.add(ch)
+                char_items.append(f"Character '{ch}': {notes[ch]}")
+                
+        # Limit character notes to prevent clutter
+        items.extend(char_items[:5])
         
-        return items
+        # Format as list items with bullets
+        formatted_items = [f"- {item}" for item in items]
+        
+        if not formatted_items:
+            default_hint = self.references.get("greek_hint", 
+                "Ancient Greek script marker; values are determined by polytonic diacritical marks.")
+            formatted_items.append(f"- —: {default_hint}")
+            
+        return formatted_items
 
     
     def _build_meaning_box(self, terms, groq_detail):

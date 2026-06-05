@@ -1,6 +1,9 @@
 import cv2
 import numpy as np
+import base64
+import json
 from PIL import Image
+from io import BytesIO
 from itertools import groupby
 from collections import Counter
 from .base_processor import BaseScriptProcessor
@@ -18,7 +21,6 @@ class EgyptianProcessor(BaseScriptProcessor):
     def detect_script(self, image_path):
         """Simplified detection - Groq Vision handles main classification"""
         try:
-            # If called by Groq Vision classification, accept
             print("[INFO] Egyptian processor activated by Groq Vision (Llama-4-Scout)")
             return True, 0.95
             
@@ -26,30 +28,111 @@ class EgyptianProcessor(BaseScriptProcessor):
             print(f"[ERROR] Egyptian detection failed: {e}")
             return False, 0.0
 
-    
+    def _identify_hieroglyphs_with_vision(self, image_path):
+        """Use Groq Vision (Llama-4-Scout) to identify hieroglyphic symbols from the full image."""
+        if not self.groq_client or not self.groq_client.is_available():
+            return None
+
+        try:
+            from groq import Groq
+
+            # Load and encode image
+            image = Image.open(image_path)
+            if max(image.size) > 1200:
+                image.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=90)
+            b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+            gardiner_labels = list(self.config.GARDINER_MAP.keys())
+            gardiner_codes = list(self.config.GARDINER_MAP.values())
+            label_list = ", ".join(
+                f"{lbl} ({code})" for lbl, code in zip(gardiner_labels, gardiner_codes)
+            )
+
+            prompt = (
+                "You are an expert Egyptologist analyzing an image of Egyptian hieroglyphs.\n\n"
+                f"Known Gardiner signs: {label_list}\n\n"
+                "Identify up to 15 of the most prominent hieroglyphic symbols visible in the image, in reading order (left-to-right, top-to-bottom).\n"
+                "For each identified symbol, pick the BEST matching Gardiner label from the list above.\n"
+                "Do not output more than 15 symbols. If a symbol doesn't match any known label, use \"unknown\".\n\n"
+                "Respond ONLY with a JSON object:\n"
+                "{\"symbols\": [\"label1\", \"label2\", \"label3\", ...]}\n"
+                "Example: {\"symbols\": [\"owl\", \"eye\", \"reed\", \"bread\", \"sun\"]}"
+            )
+
+            print("[INFO] Sending request to Groq Vision model meta-llama/llama-4-scout-17b-16e-instruct...")
+
+            client = Groq(api_key=self.groq_client.api_key)
+            completion = client.chat.completions.create(
+                model="meta-llama/llama-4-scout-17b-16e-instruct",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/jpeg;base64,{b64}",
+                                },
+                            },
+                        ],
+                    }
+                ],
+                temperature=0.1,
+                max_completion_tokens=1024,
+                response_format={"type": "json_object"},
+            )
+
+            raw = completion.choices[0].message.content
+            print(f"[INFO] Groq Vision raw response received: {raw[:150]}...")
+            data = json.loads(raw)
+            symbols = data.get("symbols", [])
+
+            if symbols and isinstance(symbols, list) and len(symbols) > 0:
+                # Validate labels against known set + "unknown"
+                valid = set(gardiner_labels) | {"unknown"}
+                cleaned = [s if s in valid else "unknown" for s in symbols]
+                if all(s == "unknown" for s in cleaned):
+                    print("[INFO] Groq Vision identified only 'unknown' symbols. Falling back.")
+                    return None
+                print(f"[INFO] Groq Vision identified {len(cleaned)} hieroglyphs: {cleaned}")
+                return cleaned
+
+        except Exception as e:
+            print(f"[WARN] Groq Vision hieroglyph identification failed: {e}")
+
+        return None
+
     def extract_text(self, image_path):
-        """Extract hieroglyphs using image segmentation"""
+        """Extract hieroglyphs — Groq Vision primary, CLIP fallback"""
         try:
             print("[INFO] Starting Egyptian hieroglyph extraction...")
-            
-            # Import required modules
+
+            # PRIMARY: Use Groq Vision to identify symbols from the full image
+            vision_labels = self._identify_hieroglyphs_with_vision(image_path)
+            if vision_labels:
+                print(f"[INFO] Using Groq Vision result ({len(vision_labels)} symbols)")
+                return vision_labels
+
+            # FALLBACK: Segment + CLIP zero-shot
+            print("[INFO] Falling back to CLIP segmentation-based classification...")
             from utils.image_utils import segment_hieroglyphs
-            
-            # Segment hieroglyphs
+
             crops = segment_hieroglyphs(image_path)
             print(f"[INFO] Segmented {len(crops)} hieroglyph regions")
-            
+
             if not crops:
                 print("[WARN] No hieroglyph regions found")
                 return []
-            
-            # Classify symbols using CLIP
+
             candidate_labels = list(self.config.GARDINER_MAP.keys())
             labels = self.clip_classifier.classify_symbols(crops, candidate_labels)
-            
-            print(f"[INFO] Classified {len(labels)} symbols: {labels}")
+
+            print(f"[INFO] CLIP classified {len(labels)} symbols: {labels}")
             return labels
-            
+
         except Exception as e:
             print(f"[ERROR] Egyptian text extraction failed: {e}")
             import traceback
@@ -74,28 +157,48 @@ class EgyptianProcessor(BaseScriptProcessor):
         }
     
     def _translate_sequence(self, labels, codes):
-        """Translate Gardiner sequence using HuggingFace model"""
-        seq = " ".join(codes)
-        prompt = f"Translate hieroglyph unicode sequence to English: {seq}"
+        """Translate Gardiner sequence using HuggingFace model or Groq fallback"""
+        valid_codes = [c for c in codes if c != "?"]
         
-        if self.translator_pipe:
+        if valid_codes and self.translator_pipe:
+            seq = " ".join(valid_codes)
+            prompt = f"Translate hieroglyph unicode sequence to English: {seq}"
             try:
                 output = self.translator_pipe(prompt, max_new_tokens=128, do_sample=False, num_beams=4)
                 text = output[0].get('generated_text') or output[0].get('translation_text') or str(output[0])
                 
-                if not is_gibberish(text):
-                    return text, True
+                if text and text.strip() != "?" and not is_gibberish(text):
+                    return text.strip(), True
                 
                 # Try alternative approach
                 alt_output = self.translator_pipe(seq, max_new_tokens=128, do_sample=False, num_beams=4)
                 alt_text = alt_output[0].get('generated_text') or alt_output[0].get('translation_text') or str(alt_output[0])
                 
-                if not is_gibberish(alt_text):
-                    return alt_text, True
+                if alt_text and alt_text.strip() != "?" and not is_gibberish(alt_text):
+                    return alt_text.strip(), True
                 
             except Exception as e:
-                print(f"[WARN] Translation failed: {e}")
+                print(f"[WARN] Seq2Seq translation failed: {e}")
         
+        # Groq Fallback for translating known symbols
+        if self.groq_client and self.groq_client.is_available():
+            try:
+                known_labels = [lbl for lbl in labels if lbl and lbl != "unknown"]
+                if known_labels:
+                    symbols_str = ", ".join(known_labels)
+                    system_prompt = "You are an expert Egyptologist and translator of ancient Egyptian hieroglyphs."
+                    user_prompt = (
+                        f"We detected a sequence of ancient Egyptian hieroglyphic symbols: {symbols_str}.\n"
+                        "Provide a concise, scholarly English translation or logical interpretation of this combination of signs.\n"
+                        "Keep it direct, under 15 words, and do not include any introductory phrases, explanations, or quotes."
+                    )
+                    translation = self.groq_client.generate_response(system_prompt, user_prompt, max_tokens=64)
+                    translation = translation.strip().replace('"', '')
+                    if translation and not is_gibberish(translation):
+                        return translation, True
+            except Exception as e:
+                print(f"[WARN] Groq fallback translation failed: {e}")
+
         # Fallback to description
         description = build_description_from_codes(codes)
         return f"(Symbols described as: {description})", False
@@ -109,13 +212,18 @@ class EgyptianProcessor(BaseScriptProcessor):
         # Generate Groq context
         groq_detail = self._generate_groq_context(translation, codes)
         
+        # Build references
+        query_terms = list(labels) + list(codes)
+        refs = self.rag_service.retrieve_grounding_list(query_terms, max_results=6)
+        
         # Build structured context
         return {
             "uses_box": {
                 "title": "Each symbol's possible use by the egyptian people",
                 "items": self._build_uses_list(labels)
             },
-            "meaning_box": self._build_meaning_box(labels, groq_detail)
+            "meaning_box": self._build_meaning_box(labels, groq_detail),
+            "references": refs
         }
     
     def _generate_groq_context(self, translation_text, codes):
@@ -137,9 +245,10 @@ class EgyptianProcessor(BaseScriptProcessor):
             )
         
         system_prompt = "You are a careful Egyptologist and historian. Provide accurate, concise scholarly context."
+        enriched_system_prompt = self.rag_service.enrich_prompt(system_prompt, translation_text, codes)
         
         return self.groq_client.generate_response(
-            system_prompt=system_prompt,
+            system_prompt=enriched_system_prompt,
             user_prompt=prompt,
             max_tokens=self.config.GROQ_CONTEXT_MAX_TOKENS
         ) or "(context unavailable due to Groq error)"

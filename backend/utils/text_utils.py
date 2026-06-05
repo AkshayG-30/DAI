@@ -19,7 +19,9 @@ def is_gibberish(text):
             return True
     
     # Check minimum word count
-    if len(words) < 2:
+    if len(words) < 1:
+        return True
+    if len(words) == 1 and len(words[0]) < 3:
         return True
     
     return False

@@ -36,7 +36,7 @@ EXPOSE 7860
 # - Preload app to share models across workers
 CMD ["gunicorn", \
      "--bind", "0.0.0.0:7860", \
-     "--workers", "2", \
-     "--timeout", "120", \
+     "--workers", "1", \
+     "--timeout", "300", \
      "--preload", \
      "app:app"]

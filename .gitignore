@@ -3,6 +3,9 @@ node_modules/
 __pycache__/
 *.pyc
 models/
+venv/
+graphify-out/
+backend/test_outputs/
 dist/
 build/
 .vscode/

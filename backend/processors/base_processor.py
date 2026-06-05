@@ -6,6 +6,10 @@ class BaseScriptProcessor(ABC):
         self.groq_client = groq_client
         self.references = references
         self.clip_classifier = clip_classifier  # Store clip_classifier
+        from services.rag_service import RAGService
+        from services.layout_parser import LayoutParser
+        self.rag_service = RAGService()
+        self.layout_parser = LayoutParser()
 
     
     @abstractmethod

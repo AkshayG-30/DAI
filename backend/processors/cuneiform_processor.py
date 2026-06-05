@@ -1,3 +1,4 @@
+import os
 import cv2
 import numpy as np
 import re
@@ -8,23 +9,41 @@ from transformers import CLIPProcessor, CLIPModel, AutoTokenizer, AutoModelForSe
 from .base_processor import BaseScriptProcessor
 from utils.text_utils import is_gibberish
 
+BACKEND_MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
+CUNEIFORM_MODEL_DIR = os.path.join(BACKEND_MODELS_DIR, "cuneiform")
+
 
 class CuneiformProcessor(BaseScriptProcessor):
     def __init__(self, groq_client, references, clip_classifier):
         super().__init__(groq_client, references, clip_classifier)
-        self.setup_cuneiform_clip()
-        self.setup_praeclarum_translator()
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        self.clip_model = None
+        self.clip_processor = None
+        self.clip_available = False
+        
+        self.cuneiform_model = None
+        self.cuneiform_tokenizer = None
+        self.translator_available = False
+        
+        # Register for dynamic VRAM management
+        from utils.gpu_diagnostics import register_processor
+        register_processor("cuneiform", self)
         
     @property
     def cuneiform_available(self):
         """Property to match interface expected by ScriptDetectionService"""
-        return getattr(self, 'clip_available', False) and getattr(self, 'translator_available', False)
+        # Always return True since we load lazily on demand
+        return True
     
 
     def setup_cuneiform_clip(self):
         """Setup CLIP for cuneiform visual recognition - MUCH better than OCR"""
         try:
-            print("[INFO] Loading CLIP for cuneiform visual recognition...")
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("cuneiform")
+            
+            print("[INFO] Lazily loading CLIP for cuneiform visual recognition...")
             
             # Use a powerful CLIP model for better ancient script understanding
             model_name = "openai/clip-vit-large-patch14"
@@ -32,9 +51,11 @@ class CuneiformProcessor(BaseScriptProcessor):
             self.clip_processor = CLIPProcessor.from_pretrained(model_name)
             self.clip_model = CLIPModel.from_pretrained(model_name)
             
-            # Move to GPU if available
-            self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
             self.clip_model.to(self.device)
+            self.clip_model.eval()  # Put in evaluation mode
+            
+            from utils.gpu_diagnostics import log_model_device
+            log_model_device("Cuneiform CLIP Recognition", self.device)
             
             # Define cuneiform sign categories for CLIP classification
             self.cuneiform_signs = [
@@ -76,17 +97,24 @@ class CuneiformProcessor(BaseScriptProcessor):
     def setup_praeclarum_translator(self):
         """Setup praeclarum translation model for converting recognized content"""
         try:
-            print("[INFO] Loading praeclarum cuneiform translation model...")
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("cuneiform")
+            
+            print("[INFO] Lazily loading praeclarum cuneiform translation model...")
             
             self.cuneiform_tokenizer = AutoTokenizer.from_pretrained(
                 "praeclarum/cuneiform",
-                cache_dir='./models/cuneiform/'
+                cache_dir=CUNEIFORM_MODEL_DIR
             )
             self.cuneiform_model = AutoModelForSeq2SeqLM.from_pretrained(
                 "praeclarum/cuneiform",
-                cache_dir='./models/cuneiform/'
+                cache_dir=CUNEIFORM_MODEL_DIR
             )
             self.cuneiform_model.to(self.device)
+            self.cuneiform_model.eval()  # Put in evaluation mode
+            
+            from utils.gpu_diagnostics import log_model_device
+            log_model_device("Cuneiform Translator (Praeclarum T5)", self.device)
             
             self.translator_available = True
             print("[INFO] Cuneiform translator ready for CLIP-recognized content")
@@ -111,11 +139,20 @@ class CuneiformProcessor(BaseScriptProcessor):
 
     def extract_text(self, image_path):
         """Extract cuneiform using CLIP visual recognition instead of OCR"""
+        if self.clip_model is None:
+            self.setup_cuneiform_clip()
+        else:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("cuneiform")
+            if str(next(self.clip_model.parameters()).device) != str(self.device):
+                print(f"[VRAM MANAGER] Activating Cuneiform CLIP model on {self.device}...")
+                self.clip_model.to(self.device)
+                
+        if not getattr(self, 'clip_available', False) or self.clip_model is None:
+            return "CUNEIFORM_CLIP_FAILED: Visual recognition model not available"
+            
         try:
             start_time = time.time()
-            
-            if not self.clip_available:
-                return "CUNEIFORM_CLIP_FAILED: Visual recognition model not available"
             
             # Method 1: CLIP-based visual analysis
             print("[INFO] Analyzing cuneiform using CLIP visual recognition...")
@@ -155,7 +192,7 @@ class CuneiformProcessor(BaseScriptProcessor):
                 padding=True
             ).to(self.device)
             
-            with torch.no_grad():
+            with torch.inference_mode():
                 outputs = self.clip_model(**inputs)
                 logits_per_image = outputs.logits_per_image
                 probs = logits_per_image.softmax(dim=1)
@@ -287,7 +324,7 @@ class CuneiformProcessor(BaseScriptProcessor):
                 padding=True
             ).to(self.device)
             
-            with torch.no_grad():
+            with torch.inference_mode():
                 outputs = self.clip_model(**inputs)
                 probs = outputs.logits_per_image.softmax(dim=1)
             
@@ -309,7 +346,16 @@ class CuneiformProcessor(BaseScriptProcessor):
 
     def translate_cuneiform(self, cuneiform_text):
         """Translate CLIP-analyzed cuneiform content using praeclarum model"""
-        if not self.translator_available:
+        if self.cuneiform_model is None:
+            self.setup_praeclarum_translator()
+        else:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("cuneiform")
+            if str(next(self.cuneiform_model.parameters()).device) != str(self.device):
+                print(f"[VRAM MANAGER] Activating Cuneiform Translator model on {self.device}...")
+                self.cuneiform_model.to(self.device)
+                
+        if not getattr(self, 'translator_available', False) or self.cuneiform_model is None:
             return "Translation unavailable - praeclarum model not loaded"
         
         # Handle CLIP analysis results
@@ -331,7 +377,7 @@ class CuneiformProcessor(BaseScriptProcessor):
                 truncation=True
             ).input_ids.to(self.device)
             
-            with torch.no_grad():
+            with torch.inference_mode():
                 outputs = self.cuneiform_model.generate(
                     inputs,
                     max_new_tokens=200,
@@ -532,12 +578,20 @@ class CuneiformProcessor(BaseScriptProcessor):
         
         groq_detail = self._generate_groq_context(cuneiform_text)
         
+        # Build references using words/symbols in cuneiform text
+        words = re.findall(r'\w+', cuneiform_text) if cuneiform_text else []
+        query_terms = list(words)
+        if cuneiform_text:
+            query_terms.extend([char for char in cuneiform_text if char.strip()])
+        refs = self.rag_service.retrieve_grounding_list(query_terms, max_results=6)
+        
         return {
             "uses_box": {
                 "title": "Cuneiform symbols and their ancient usage",
                 "items": self._build_uses_list(cuneiform_text)
             },
-            "meaning_box": self._build_meaning_box(cuneiform_text, groq_detail, processed_result)
+            "meaning_box": self._build_meaning_box(cuneiform_text, groq_detail, processed_result),
+            "references": refs
         }
 
     def _generate_groq_context(self, cuneiform_text):
@@ -563,9 +617,10 @@ class CuneiformProcessor(BaseScriptProcessor):
             )
         
         system_prompt = "You are an expert Assyriologist and ancient Near Eastern historian. Provide accurate, concise scholarly analysis of cuneiform texts, focusing on historical context, linguistic analysis, and cultural significance."
+        enriched_system_prompt = self.rag_service.enrich_prompt(system_prompt, cuneiform_text)
         
         return self.groq_client.generate_response(
-            system_prompt=system_prompt,
+            system_prompt=enriched_system_prompt,
             user_prompt=prompt
         ) or "(Historical context unavailable due to Groq error)"
 

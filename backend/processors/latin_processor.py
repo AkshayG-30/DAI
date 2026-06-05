@@ -1,3 +1,4 @@
+import os
 import cv2
 import numpy as np
 import re
@@ -8,34 +9,59 @@ import torch
 from .base_processor import BaseScriptProcessor
 from utils.text_utils import is_gibberish
 
+BACKEND_MODELS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "models"))
+TRIDIS_MODEL_DIR = os.path.join(BACKEND_MODELS_DIR, "tridis")
+TROCR_LATIN_MODEL_DIR = os.path.join(BACKEND_MODELS_DIR, "trocr_latin")
+
 
 class LatinProcessor(BaseScriptProcessor):
     def __init__(self, groq_client, references, clip_classifier):
         super().__init__(groq_client, references, clip_classifier)
-        self.setup_tridis_htr()
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        self.tridis_model = None
+        self.tridis_processor = None
+        self.tridis_available = False
+        
+        self.trocr_latin_model = None
+        self.trocr_latin_processor = None
+        self.trocr_latin_available = False
+        
+        self.active_style = "cursive"
+        self.active_model = "None"
+        
         self.setup_tesseract_fallback()
+        
+        # Register for dynamic VRAM management
+        from utils.gpu_diagnostics import register_processor
+        register_processor("latin", self)
 
     def setup_tridis_htr(self):
         """Setup TRIDIS HTR model - BEST for medieval Latin manuscripts"""
         try:
-            print("[INFO] Loading TRIDIS HTR model for medieval Latin...")
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("latin")
+            
+            print("[INFO] Lazily loading TRIDIS HTR model for medieval Latin...")
             print("[INFO] This model specializes in 13th-16th century manuscripts with automatic abbreviation expansion")
             
             # TRIDIS model from Hugging Face - runs locally after download
             self.tridis_processor = TrOCRProcessor.from_pretrained(
                 'magistermilitum/tridis_HTR',
-                cache_dir='./models/tridis/',
+                cache_dir=TRIDIS_MODEL_DIR,
                 local_files_only=False  # Download first time, then cache locally
             )
             self.tridis_model = VisionEncoderDecoderModel.from_pretrained(
                 'magistermilitum/tridis_HTR', 
-                cache_dir='./models/tridis/',
+                cache_dir=TRIDIS_MODEL_DIR,
                 local_files_only=False
             )
             
-            # Move to GPU if available
-            self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
             self.tridis_model.to(self.device)
+            self.tridis_model.eval()  # Put in evaluation mode
+            
+            from utils.gpu_diagnostics import log_model_device
+            log_model_device("Latin TRIDIS HTR (Cursive)", self.device)
             
             print(f"[INFO] TRIDIS HTR loaded successfully on {self.device}")
             print("[INFO] Training: 245,000 lines of Latin/Old French/Old Spanish medieval manuscripts")
@@ -46,6 +72,60 @@ class LatinProcessor(BaseScriptProcessor):
             print(f"[ERROR] TRIDIS HTR model failed to load: {e}")
             print("[WARN] Falling back to Tesseract for basic Latin recognition...")
             self.tridis_available = False
+
+    def setup_trocr_base_latin(self):
+        """Setup trocr-base-latin model - BEST for printed or carved classical Latin"""
+        try:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("latin")
+            
+            print("[INFO] Lazily loading trocr-base-latin model for printed/carved Latin...")
+            self.trocr_latin_processor = TrOCRProcessor.from_pretrained(
+                'magistermilitum/trocr-base-latin',
+                cache_dir=TROCR_LATIN_MODEL_DIR,
+                local_files_only=False
+            )
+            self.trocr_latin_model = VisionEncoderDecoderModel.from_pretrained(
+                'magistermilitum/trocr-base-latin',
+                cache_dir=TROCR_LATIN_MODEL_DIR,
+                local_files_only=False
+            )
+            
+            self.trocr_latin_model.to(self.device)
+            self.trocr_latin_model.eval()  # Put in evaluation mode
+            
+            from utils.gpu_diagnostics import log_model_device
+            log_model_device("Latin TrOCR (Printed)", self.device)
+            
+            self.trocr_latin_available = True
+            print(f"[INFO] trocr-base-latin loaded successfully on {self.device}")
+        except Exception as e:
+            print(f"[WARN] magistermilitum/trocr-base-latin model failed to load ({e}). Trying public fallback 'microsoft/trocr-base-printed'...")
+            try:
+                # Free VRAM again in case partial allocation left residue
+                reclaim_vram_for("latin")
+                self.trocr_latin_processor = TrOCRProcessor.from_pretrained(
+                    'microsoft/trocr-base-printed',
+                    cache_dir=TROCR_LATIN_MODEL_DIR,
+                    local_files_only=False
+                )
+                self.trocr_latin_model = VisionEncoderDecoderModel.from_pretrained(
+                    'microsoft/trocr-base-printed',
+                    cache_dir=TROCR_LATIN_MODEL_DIR,
+                    local_files_only=False
+                )
+                self.trocr_latin_model.to(self.device)
+                self.trocr_latin_model.eval()  # Put in evaluation mode
+                
+                from utils.gpu_diagnostics import log_model_device
+                log_model_device("Latin TrOCR (Printed Fallback)", self.device)
+                
+                self.trocr_latin_available = True
+                print(f"[INFO] Public fallback microsoft/trocr-base-printed loaded successfully on {self.device}")
+            except Exception as ex:
+                print(f"[ERROR] All printed Latin models failed to load: {ex}")
+                self.trocr_latin_available = False
+
 
     def setup_tesseract_fallback(self):
         """Setup Tesseract as fallback for basic Latin recognition"""
@@ -93,49 +173,237 @@ class LatinProcessor(BaseScriptProcessor):
             return False, 0.0
 
     def extract_text(self, image_path):
-        """Extract text using TRIDIS HTR (medieval specialist) with Tesseract fallback"""
+        """Extract text using dual-mode routing: trocr-base-latin for printed, tridis_HTR for cursive"""
         try:
             start_time = time.time()
             
-            # Method 1: TRIDIS HTR (BEST for medieval Latin manuscripts)
-            if self.tridis_available:
-                print("[INFO] Processing with TRIDIS HTR - medieval manuscript specialist...")
-                tridis_text = self._extract_with_tridis_htr(image_path)
-                
-                if tridis_text and self._validate_medieval_latin_text(tridis_text):
-                    processing_time = time.time() - start_time
-                    print(f"[SUCCESS] TRIDIS HTR completed in {processing_time:.2f}s")
-                    return tridis_text
-                else:
-                    print("[WARN] TRIDIS HTR returned poor quality result, trying fallback...")
+            # Step 1: Detect script style
+            style = self.layout_parser.detect_writing_style(image_path, self.clip_classifier)
+            print(f"[INFO] Latin writing style detected: {style.upper()}")
             
-            # Method 2: Tesseract fallback
+            primary_text = ""
+            fallback_text = ""
+            
+            # Ensure the required model is loaded dynamically
+            if style == "printed":
+                if self.trocr_latin_model is None:
+                    self.setup_trocr_base_latin()
+                else:
+                    from utils.gpu_diagnostics import reclaim_vram_for
+                    reclaim_vram_for("latin")
+                    if str(next(self.trocr_latin_model.parameters()).device) != str(self.device):
+                        print(f"[VRAM MANAGER] Activating Latin TrOCR (Printed) model on {self.device}...")
+                        self.trocr_latin_model.to(self.device)
+            else:
+                if self.tridis_model is None:
+                    self.setup_tridis_htr()
+                else:
+                    from utils.gpu_diagnostics import reclaim_vram_for
+                    reclaim_vram_for("latin")
+                    if str(next(self.tridis_model.parameters()).device) != str(self.device):
+                        print(f"[VRAM MANAGER] Activating Latin TRIDIS HTR (Cursive) model on {self.device}...")
+                        self.tridis_model.to(self.device)
+            
+            if style == "printed" and self.trocr_latin_available:
+                print("[INFO] Routing to printed/carved Latin model (trocr-base-latin)...")
+                primary_text = self._extract_with_trocr_base_latin(image_path)
+                if primary_text and self._validate_latin_text(primary_text, style):
+                    processing_time = time.time() - start_time
+                    print(f"[SUCCESS] Routed to trocr-base-latin and completed in {processing_time:.2f}s")
+                    self.active_style = "printed"
+                    self.active_model = "trocr-base-latin"
+                    return primary_text
+                else:
+                    print("[WARN] trocr-base-latin returned poor quality result, trying TRIDIS HTR fallback...")
+                    if self.tridis_model is None:
+                        self.setup_tridis_htr()
+                    if self.tridis_available:
+                        fallback_text = self._extract_with_tridis_htr(image_path)
+            
+            else:  # cursive / manuscript
+                print("[INFO] Routing to medieval manuscript model (tridis_HTR)...")
+                if self.tridis_available:
+                    primary_text = self._extract_with_tridis_htr(image_path)
+                    if primary_text and self._validate_latin_text(primary_text, style):
+                        processing_time = time.time() - start_time
+                        print(f"[SUCCESS] Routed to tridis_HTR and completed in {processing_time:.2f}s")
+                        self.active_style = "cursive"
+                        self.active_model = "tridis_HTR"
+                        return primary_text
+                    else:
+                        print("[WARN] TRIDIS HTR returned poor quality result, trying trocr-base-latin fallback...")
+                        if self.trocr_latin_model is None:
+                            self.setup_trocr_base_latin()
+                        if self.trocr_latin_available:
+                            fallback_text = self._extract_with_trocr_base_latin(image_path)
+            
+            # Step 2: Check fallback text from the other model
+            if fallback_text and self._validate_latin_text(fallback_text, "printed" if style == "cursive" else "cursive"):
+                processing_time = time.time() - start_time
+                print(f"[SUCCESS] Fallback model transcription successful in {processing_time:.2f}s")
+                self.active_style = "printed" if style == "cursive" else "cursive"
+                self.active_model = "trocr-base-latin" if style == "cursive" else "tridis_HTR"
+                return fallback_text
+                
+            # Step 3: Tesseract fallback
             if self.tesseract_available:
-                print("[INFO] Processing with Tesseract fallback...")
+                print("[INFO] Neural models failed. Processing with Tesseract fallback...")
                 tesseract_text = self._extract_with_tesseract_enhanced(image_path)
                 
-                if tesseract_text and self._validate_medieval_latin_text(tesseract_text):
+                if tesseract_text and self._validate_latin_text(tesseract_text, "any"):
                     processing_time = time.time() - start_time
                     print(f"[SUCCESS] Tesseract fallback completed in {processing_time:.2f}s")
+                    self.active_style = "printed"  # Tesseract works best on printed
+                    self.active_model = "Tesseract OCR"
                     return tesseract_text
                 else:
-                    print("[WARN] Tesseract also returned poor quality result")
+                    print("[WARN] Tesseract returned poor quality result, trying layout-aware segmentation fallback...")
+                    
+                    # Method 3: Layout-aware line segment fallback
+                    layout_aware_text = self._extract_layout_aware_ocr(image_path)
+                    if layout_aware_text and self._validate_latin_text(layout_aware_text, "any"):
+                        processing_time = time.time() - start_time
+                        print(f"[SUCCESS] Layout-aware OCR completed in {processing_time:.2f}s")
+                        self.active_style = "printed"
+                        self.active_model = "Tesseract Layout-Aware"
+                        return layout_aware_text
             
             print("[ERROR] All OCR methods failed or returned poor quality results")
+            self.active_style = "unknown"
+            self.active_model = "None"
             return "No readable Latin text detected with sufficient confidence"
             
         except Exception as e:
             print(f"[ERROR] Latin text extraction failed: {e}")
+            self.active_style = "error"
+            self.active_model = "None"
             return f"Error during text extraction: {str(e)}"
 
+    def _extract_with_trocr_base_latin(self, image_path):
+        """Extract text using trocr-base-latin - SPECIALIZED for printed/carved Latin"""
+        if self.trocr_latin_model is None:
+            self.setup_trocr_base_latin()
+        else:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("latin")
+            if str(next(self.trocr_latin_model.parameters()).device) != str(self.device):
+                print(f"[VRAM MANAGER] Activating Latin TrOCR model on {self.device}...")
+                self.trocr_latin_model.to(self.device)
+                
+        if not getattr(self, 'trocr_latin_available', False) or self.trocr_latin_model is None:
+            return ""
+            
+        try:
+            image = Image.open(image_path).convert("RGB")
+            print(f"[INFO] Processing image with trocr-base-latin: {image.size[0]}x{image.size[1]} pixels")
+            
+            # Since trocr models are line-level OCR models, segment into lines first
+            layout = self.layout_parser.analyze_layout(image_path)
+            crops = self.layout_parser.crop_lines(image_path, layout)
+            
+            if crops and len(crops) > 1:
+                print(f"[INFO] Image contains multiple lines ({len(crops)}). Running line-by-line trocr-base-latin...")
+                line_texts = []
+                for idx, crop in enumerate(crops):
+                    text = self._ocr_single_crop_with_trocr_base_latin(crop)
+                    if text:
+                        line_texts.append(text)
+                return "\n".join(line_texts)
+            else:
+                print("[INFO] Single line detected or layout parser returned no lines. Processing full image...")
+                return self._ocr_single_crop_with_trocr_base_latin(image)
+                
+        except Exception as e:
+            print(f"[ERROR] trocr-base-latin extraction failed: {e}")
+            return ""
+
+    def _ocr_single_crop_with_trocr_base_latin(self, crop_image):
+        """Helper to run trocr-base-latin inference on a single image crop"""
+        try:
+            pixel_values = self.trocr_latin_processor(
+                images=crop_image, 
+                return_tensors="pt"
+            ).pixel_values.to(self.device)
+            
+            with torch.inference_mode():
+                generated_ids = self.trocr_latin_model.generate(
+                    pixel_values,
+                    max_length=512,
+                    num_beams=4,
+                    early_stopping=True
+                )
+                
+            text = self.trocr_latin_processor.batch_decode(
+                generated_ids, 
+                skip_special_tokens=True
+            )[0]
+            
+            text = ' '.join(text.split())
+            return text.strip()
+        except Exception as e:
+            print(f"[ERROR] Single line OCR with trocr-base-latin failed: {e}")
+            return ""
+
     def _extract_with_tridis_htr(self, image_path):
-        """Extract text using TRIDIS HTR - SPECIALIZED for medieval Latin manuscripts"""
+        """Extract text using TRIDIS HTR - SPECIALIZED for medieval Latin manuscripts.
+        Uses layout-aware line segmentation so multi-line documents are fully transcribed."""
+        if self.tridis_model is None:
+            self.setup_tridis_htr()
+        else:
+            from utils.gpu_diagnostics import reclaim_vram_for
+            reclaim_vram_for("latin")
+            if str(next(self.tridis_model.parameters()).device) != str(self.device):
+                print(f"[VRAM MANAGER] Activating Latin TRIDIS model on {self.device}...")
+                self.tridis_model.to(self.device)
+                
+        if not getattr(self, 'tridis_available', False) or self.tridis_model is None:
+            return ""
+            
         try:
             # Load and validate image
             image = Image.open(image_path).convert("RGB")
-            print(f"[INFO] Processing image: {image.size[0]}x{image.size[1]} pixels")
+            print(f"[INFO] Processing image with TRIDIS HTR: {image.size[0]}x{image.size[1]} pixels")
             
-            # Enhanced preprocessing for medieval manuscripts
+            # Use layout parser to segment into individual lines
+            layout = self.layout_parser.analyze_layout(image_path)
+            crops = self.layout_parser.crop_lines(image_path, layout)
+            
+            if crops and len(crops) > 1:
+                # Cap lines to prevent timeout on very large documents (CPU inference)
+                MAX_LINES = 50
+                total_detected = len(crops)
+                if len(crops) > MAX_LINES:
+                    print(f"[INFO] Layout parser detected {total_detected} text lines. Capping to {MAX_LINES} for performance.")
+                    crops = crops[:MAX_LINES]
+                else:
+                    print(f"[INFO] Layout parser detected {total_detected} text lines. Running line-by-line TRIDIS HTR...")
+                
+                line_texts = []
+                for idx, crop in enumerate(crops):
+                    # Preprocess each line crop for medieval manuscripts
+                    enhanced_crop = self._preprocess_for_medieval_manuscript(crop)
+                    text = self._ocr_single_crop_with_tridis(enhanced_crop)
+                    if text:
+                        line_texts.append(text)
+                        print(f"  [LINE {idx+1}/{len(crops)}] {text[:80]}...")
+                
+                if line_texts:
+                    full_text = "\n".join(line_texts)
+                    # Post-process medieval abbreviations, corrections, and formatting
+                    processed_text = self._post_process_medieval_text(full_text)
+                    
+                    char_count = len(processed_text)
+                    word_count = len(processed_text.split())
+                    print(f"[INFO] TRIDIS HTR extracted (multi-line): {char_count} characters, {word_count} words from {len(line_texts)} lines")
+                    
+                    medieval_features = self._analyze_medieval_features(processed_text)
+                    if medieval_features:
+                        print(f"[INFO] Medieval features detected: {', '.join(medieval_features)}")
+                    
+                    return processed_text.strip()
+            
+            # Single line or no layout detected — process full image
+            print("[INFO] Single line or no layout segmentation. Processing full image with TRIDIS HTR...")
             enhanced_image = self._preprocess_for_medieval_manuscript(image)
             
             # Process with TRIDIS HTR
@@ -146,7 +414,7 @@ class LatinProcessor(BaseScriptProcessor):
             ).pixel_values.to(self.device)
             
             # Generate text with parameters optimized for medieval manuscripts
-            with torch.no_grad():
+            with torch.inference_mode():
                 generated_ids = self.tridis_model.generate(
                     pixel_values,
                     max_length=768,  # Longer sequences for medieval texts with abbreviations
@@ -183,6 +451,37 @@ class LatinProcessor(BaseScriptProcessor):
             print(f"[ERROR] TRIDIS HTR extraction failed: {e}")
             return ""
 
+    def _ocr_single_crop_with_tridis(self, crop_image):
+        """Helper to run TRIDIS HTR inference on a single line crop image"""
+        try:
+            pixel_values = self.tridis_processor(
+                images=crop_image, 
+                return_tensors="pt"
+            ).pixel_values.to(self.device)
+            
+            with torch.inference_mode():
+                generated_ids = self.tridis_model.generate(
+                    pixel_values,
+                    max_length=768,
+                    num_beams=6,
+                    early_stopping=True,
+                    do_sample=False,
+                    repetition_penalty=1.15,
+                    length_penalty=0.8,
+                    no_repeat_ngram_size=2
+                )
+                
+            text = self.tridis_processor.batch_decode(
+                generated_ids, 
+                skip_special_tokens=True
+            )[0]
+            
+            text = ' '.join(text.split())
+            return text.strip()
+        except Exception as e:
+            print(f"[ERROR] Single line OCR with TRIDIS failed: {e}")
+            return ""
+
     def _preprocess_for_medieval_manuscript(self, image):
         """Enhanced preprocessing specifically optimized for medieval manuscripts"""
         try:
@@ -213,8 +512,8 @@ class LatinProcessor(BaseScriptProcessor):
             # Step 4: Normalize intensity range for optimal TRIDIS input
             normalized = cv2.normalize(sharpened, None, 0, 255, cv2.NORM_MINMAX)
             
-            # Convert back to PIL format
-            processed_image = Image.fromarray(normalized)
+            # Convert back to PIL format and ensure it is RGB mode
+            processed_image = Image.fromarray(normalized).convert("RGB")
             
             print("[INFO] Medieval preprocessing completed: contrast enhanced, denoised, sharpened")
             return processed_image
@@ -385,6 +684,55 @@ class LatinProcessor(BaseScriptProcessor):
             print(f"[ERROR] Enhanced Tesseract extraction failed: {e}")
             return ""
 
+    def _extract_layout_aware_ocr(self, image_path):
+        """Extract text by segmenting the page layout into lines first for improved readability order"""
+        try:
+            import pytesseract
+            print("[INFO] Running layout-aware line segmentation...")
+            layout = self.layout_parser.analyze_layout(image_path)
+            crops = self.layout_parser.crop_lines(image_path, layout)
+            
+            if not crops:
+                print("[WARN] Layout parser returned no line crops")
+                return ""
+                
+            print(f"[INFO] Layout-aware line parser cropped {len(crops)} lines")
+            line_texts = []
+            
+            for idx, crop in enumerate(crops):
+                # Enhance line crop for OCR
+                crop_cv = cv2.cvtColor(np.array(crop), cv2.COLOR_RGB2BGR)
+                gray = cv2.cvtColor(crop_cv, cv2.COLOR_BGR2GRAY)
+                clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4,4))
+                enhanced = clahe.apply(gray)
+                crop_pil = Image.fromarray(enhanced)
+                
+                # Single line OCR configuration
+                config = '--oem 3 --psm 7'
+                
+                # Try Latin OCR first
+                text = pytesseract.image_to_string(
+                    crop_pil,
+                    lang='lat',
+                    config=config
+                ).strip()
+                
+                # Try English fallback
+                if not text or len(text) < 3:
+                    text = pytesseract.image_to_string(
+                        crop_pil,
+                        lang='eng',
+                        config=config
+                    ).strip()
+                    
+                if text:
+                    line_texts.append(self._post_process_tesseract_text(text))
+            
+            return "\n".join(line_texts)
+        except Exception as e:
+            print(f"[WARN] Layout aware Latin OCR failed: {e}")
+            return ""
+
     def _preprocess_for_tesseract_enhanced(self, image):
         """Enhanced preprocessing for Tesseract OCR"""
         try:
@@ -487,33 +835,38 @@ class LatinProcessor(BaseScriptProcessor):
             print(f"[WARN] Tesseract post-processing failed: {e}")
             return text
 
-    def _validate_medieval_latin_text(self, text):
-        """Validate text with enhanced criteria for medieval Latin"""
+    def _validate_latin_text(self, text, style="any"):
+        """Validate text with criteria appropriate for classical/printed or medieval Latin"""
         if not text or len(text.strip()) < 3:
             return False
-        
-        try:
-            # Count different types of meaningful content
-            latin_chars = sum(c.isalpha() and c.lower() in "abcdefghijklmnopqrstuvwxyz" for c in text)
-            medieval_symbols = sum(1 for c in text if c in "꜠꜡ꜣꜥꝁꝑꝛꞁꞃ℞℟℣†‡¶§[]")
-            medieval_words = ['domini', 'facimus', 'quod', 'enim', 'pro', 'cum', 'per', 'sunt']
-            word_bonus = sum(3 for word in medieval_words if word in text.lower())  # 3x weight for medieval words
             
-            total_meaningful = latin_chars + medieval_symbols + word_bonus
+        try:
+            # Count Latin characters
+            latin_chars = sum(c.isalpha() and c.lower() in "abcdefghijklmnopqrstuvwxyz" for c in text)
             total_chars = len(text.replace(' ', ''))
             
             if total_chars == 0:
                 return False
+                
+            latin_ratio = latin_chars / max(total_chars, 1)
             
-            # More generous validation for medieval texts
+            # For printed/classical Latin, we require a high ratio of standard alphabetical letters
+            if style == "printed":
+                return latin_chars >= 5 and latin_ratio >= 0.6
+                
+            # For cursive/medieval Latin, we can be more generous and include medieval symbol weight
+            medieval_symbols = sum(1 for c in text if c in "꜠꜡ꜣꜥꝁꝑꝛꞁꞃ℞℟℣†‡¶§[]")
+            medieval_words = ['domini', 'facimus', 'quod', 'enim', 'pro', 'cum', 'per', 'sunt']
+            word_bonus = sum(3 for word in medieval_words if word in text.lower())
+            
+            total_meaningful = latin_chars + medieval_symbols + word_bonus
             meaningful_ratio = total_meaningful / max(total_chars, 1)
             
-            # Different validation thresholds
-            if total_meaningful >= 10:  # Substantial content
+            if total_meaningful >= 10:
                 return True
-            elif meaningful_ratio >= 0.6:  # High quality ratio
-                return True  
-            elif total_meaningful >= 5 and meaningful_ratio >= 0.3:  # Moderate content with decent ratio
+            elif meaningful_ratio >= 0.6:
+                return True
+            elif total_meaningful >= 5 and meaningful_ratio >= 0.3:
                 return True
             else:
                 return False
@@ -521,6 +874,7 @@ class LatinProcessor(BaseScriptProcessor):
         except Exception as e:
             print(f"[WARN] Text validation failed: {e}")
             return len(text.strip()) >= 5  # Fallback validation
+
 
     def process_text(self, latin_text):
         """Process extracted Latin text with comprehensive TRIDIS-aware analysis"""
@@ -565,16 +919,17 @@ class LatinProcessor(BaseScriptProcessor):
         validation = {
             "latin_ratio": sum(c.isalpha() and c.lower() in "abcdefghijklmnopqrstuvwxyz" for c in latin_text) / max(1, len(latin_text)),
             "quality_score": self._calculate_comprehensive_quality_score(latin_text),
-            "ocr_method": "TRIDIS HTR (Medieval Manuscript Specialist)" if self.tridis_available else "Tesseract OCR",
-            "model_specialization": "13th-16th century manuscripts" if self.tridis_available else "General Latin text",
+            "ocr_method": getattr(self, 'active_model', "TRIDIS HTR (Medieval Manuscript Specialist)" if self.tridis_available else "Tesseract OCR"),
+            "model_specialization": "General Latin text" if getattr(self, 'active_style', '') == 'printed' else ("13th-16th century manuscripts" if self.tridis_available else "General Latin text"),
             "medieval_features_detected": bool(medieval_symbols or expansions_found or correction_markers),
-            "tridis_used": self.tridis_available,
-            "manuscript_period": "Late Medieval (13th-16th centuries)" if (medieval_symbols or expansions_found) else "Classical/Modern",
-            "text_type": self._determine_text_type(latin_text),
+            "tridis_used": getattr(self, 'active_model', '') == 'tridis_HTR',
+            "manuscript_period": "Classical/Roman Monumental" if getattr(self, 'active_style', '') == 'printed' else ("Late Medieval (13th-16th centuries)" if (medieval_symbols or expansions_found) else "Classical/Modern"),
+            "text_type": "classical_inscription" if getattr(self, 'active_style', '') == 'printed' else self._determine_text_type(latin_text),
             "abbreviations_expanded": len(expansions_found) > 0,
             "named_entities_detected": len(unique_entities) > 0,
             "scribal_corrections_found": correction_markers > 0,
-            "confidence_level": self._determine_confidence_level(latin_text)
+            "confidence_level": self._determine_confidence_level(latin_text),
+            "writing_style": getattr(self, 'active_style', 'cursive')
         }
         
         return {
@@ -600,7 +955,7 @@ class LatinProcessor(BaseScriptProcessor):
         score += (latin_chars / max(1, len(text))) * 0.25
         
         # TRIDIS Medieval bonuses (only if TRIDIS was used)
-        if self.tridis_available:
+        if self.tridis_available and getattr(self, 'active_model', '') == 'tridis_HTR':
             # Expanded abbreviations (major quality indicator)
             medieval_expansions = ['domini', 'facimus', 'pro', 'quod', 'enim', 'cum', 'per', 'sunt']
             expansion_count = sum(1 for exp in medieval_expansions if exp in text.lower())
@@ -619,6 +974,7 @@ class LatinProcessor(BaseScriptProcessor):
         medieval_symbols = ['꜠', '꜡', 'ꜣ', 'ꜥ', 'ꝁ', 'ꝑ', 'ꝛ', 'ꞁ', 'ꞃ', '℞', '℟', '℣', '†', '‡', '¶', '§']
         symbol_count = sum(1 for symbol in medieval_symbols if symbol in text)
         score += min(symbol_count * 0.04, 0.15)  # Max 0.15 bonus
+
         
         # Word formation
         if len(words) > 1:
@@ -672,12 +1028,20 @@ class LatinProcessor(BaseScriptProcessor):
         
         groq_detail = self._generate_groq_context(latin_text)
         
+        # Build references using words/symbols in Latin text
+        words = re.findall(r'\w+', latin_text) if latin_text else []
+        query_terms = list(words)
+        if latin_text:
+            query_terms.extend([char for char in latin_text if char.strip()])
+        refs = self.rag_service.retrieve_grounding_list(query_terms, max_results=6)
+        
         return {
             "uses_box": {
                 "title": "Medieval Latin manuscript analysis",
                 "items": self._build_uses_list(latin_text)
             },
-            "meaning_box": self._build_enhanced_meaning_box(latin_text, groq_detail, processed_result)
+            "meaning_box": self._build_enhanced_meaning_box(latin_text, groq_detail, processed_result),
+            "references": refs
         }
 
     def _generate_groq_context(self, latin_text):
@@ -714,9 +1078,10 @@ class LatinProcessor(BaseScriptProcessor):
             )
         
         system_prompt = "You are a medieval Latin paleography specialist and historian. Provide accurate, concise scholarly analysis focusing on manuscript traditions, abbreviation practices, and documentary contexts of the late medieval period."
+        enriched_system_prompt = self.rag_service.enrich_prompt(system_prompt, latin_text)
         
         return self.groq_client.generate_response(
-            system_prompt=system_prompt,
+            system_prompt=enriched_system_prompt,
             user_prompt=prompt
         ) or "(Historical context unavailable due to Groq error)"
 
