@@ -440,6 +440,19 @@ def info():
     })
 
 
+# --- Model initialization ---
+# When running under gunicorn (or any WSGI server), __name__ != "__main__",
+# so we initialize models at module level. The gunicorn --preload flag ensures
+# this runs once in the master process before forking workers.
+def _auto_initialize():
+    """Initialize models when running under a WSGI server (gunicorn, waitress, etc.)"""
+    if os.getenv("WERKZEUG_RUN_MAIN") == "true":
+        # Flask reloader child process — handled by __main__ block
+        return
+    print("[INIT] WSGI server detected — initializing models...")
+    initialize_models()
+
+
 if __name__ == "__main__":
     print("[INIT] Starting Ancient Script Recognition System...")
     
@@ -455,3 +468,6 @@ if __name__ == "__main__":
         
     print(f"[INFO] Starting server on port {port}")
     app.run(host="0.0.0.0", port=port, debug=debug)
+else:
+    # Running under gunicorn / WSGI
+    _auto_initialize()

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+models/hf_cache/
+models/cuneiform/
+models/greek_trocr/
+models/tridis/
+models/trocr_latin/
+test_outputs/
+*.md
+.git/
+.gitignore
