@@ -457,7 +457,7 @@ if __name__ == "__main__":
     print("[INIT] Starting Ancient Script Recognition System...")
     
     # Start Flask app
-    port = int(os.getenv("PORT", 5000))
+    port = int(os.getenv("PORT", 7860))
     debug = os.getenv("DEBUG", "False").lower() == "true"
     
     # Initialize all models (only in child process if debug mode is on to avoid duplicate threads)
