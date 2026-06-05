@@ -1,6 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import './App.css';
 
+// API base URL — set REACT_APP_API_URL in .env.local for local dev,
+// or in your deployment platform (Vercel, Netlify) for production.
+const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000';
+
 function App() {
   const [preview, setPreview] = useState(null);
   const [showPreview, setShowPreview] = useState(false);
@@ -28,6 +32,15 @@ function App() {
     confirmPassword: '' 
   });
   const [authErrors, setAuthErrors] = useState({});
+
+  // Chatbot states
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMinimized, setChatMinimized] = useState(false);
+  const [chatMessages, setChatMessages] = useState([
+    { role: 'assistant', content: 'Hello! I am your DecipherAI scholar assistant. Ask me anything about this manuscript, the script, or its historical background!' }
+  ]);
+  const [chatInput, setChatInput] = useState('');
+  const [chatLoading, setChatLoading] = useState(false);
 
   // Added magical home page state
   const [showMagicalHome, setShowMagicalHome] = useState(true);
@@ -419,7 +432,7 @@ function App() {
     formData.append('image', file);
 
     try {
-      const response = await fetch('http://localhost:5000/analyze', {
+      const response = await fetch(`${API_URL}/analyze`, {
         method: 'POST',
         body: formData
       });
@@ -451,6 +464,39 @@ function App() {
     setShowResults(false);
     const fileInput = document.getElementById('fileInput');
     if (fileInput) fileInput.value = '';
+  };
+
+  const handleSendMessage = async (e) => {
+    e.preventDefault();
+    if (!chatInput.trim() || chatLoading) return;
+    
+    const userMsg = { role: 'user', content: chatInput };
+    setChatMessages(prev => [...prev, userMsg]);
+    setChatInput('');
+    setChatLoading(true);
+    
+    try {
+      const response = await fetch(`${API_URL}/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: userMsg.content,
+          history: chatMessages.filter(m => m.role !== 'system'),
+          context: translation + "\n\n" + (detectedText || "")
+        })
+      });
+      
+      const data = await response.json();
+      if (data.reply) {
+        setChatMessages(prev => [...prev, { role: 'assistant', content: data.reply }]);
+      } else {
+        setChatMessages(prev => [...prev, { role: 'assistant', content: 'The scholar assistant encountered an issue. Please try again.' }]);
+      }
+    } catch (err) {
+      setChatMessages(prev => [...prev, { role: 'assistant', content: 'Connection to the scholar assistant failed.' }]);
+    } finally {
+      setChatLoading(false);
+    }
   };
 
   const scrollToSection = (id) => {
@@ -1794,18 +1840,30 @@ function App() {
           </div>
 
           {showProcessing && (
-            <div className="processing-section">
-              <div className="processing-steps">
+            <div className="processing-section-premium">
+              <div className="pipeline-visual-header">
+                <div className="loading-spinner-premium"></div>
+                <h2>AI Engine Decoding in Progress...</h2>
+                <p>Running multi-modal analysis, HTR layout parsing, & RAG-grounded contextualization</p>
+              </div>
+              <div className="pipeline-horizontal-flow">
                 {[
-                  "📸 Analyzing image...",
-                  "🔍 Identifying characters...",
-                  "🧠 Generating translation...",
-                  "📚 Creating historical context...",
-                  "🎬 Generating video..."
-                ].map((text, i) => (
-                  <div key={i} className="processing-step active">
-                    <div className="step-indicator"></div>
-                    <span>{text}</span>
+                  { label: "Image Preprocessing", icon: "📸", desc: "Adaptive noise & deskewing" },
+                  { label: "Script Identification", icon: "🧠", desc: "CLIP vision routing" },
+                  { label: "Layout line parsing", icon: "📏", desc: "OpenCV projection profiles" },
+                  { label: "Specialized HTR/OCR", icon: "🔍", desc: "Line crop sequences decoding" },
+                  { label: "Translation Model", icon: "🔤", desc: "Translating to English" },
+                  { label: "RAG Grounding & Context", icon: "📚", desc: "Assyriology/Egyptology citations" }
+                ].map((step, idx) => (
+                  <div key={idx} className="flow-step-wrapper">
+                    <div className="flow-step-circle">
+                      <span className="step-icon-large">{step.icon}</span>
+                    </div>
+                    <div className="flow-step-info">
+                      <h4>{step.label}</h4>
+                      <p>{step.desc}</p>
+                    </div>
+                    {idx < 5 && <div className="flow-step-connector"></div>}
                   </div>
                 ))}
               </div>
@@ -1827,10 +1885,106 @@ function App() {
                   <HistoricalContextBoxes ctx={historicalContext} />
                 </div>
               </div>
+
+              {historicalContext && historicalContext.references && historicalContext.references.length > 0 && (
+                <div className="result-card bibliography-card" style={{ marginTop: '24px' }}>
+                  <h3>📚 RAG-Grounded Scholarly Citations</h3>
+                  <p className="bibliography-subtitle">
+                    The following reference records were matched from the RAG bibliography index to verify script definitions, paleographical attributes, and sign forms.
+                  </p>
+                  <div className="references-grid">
+                    {historicalContext.references.map((ref, idx) => (
+                      <div key={idx} className="reference-item-card">
+                        <div className="ref-badge">{ref.category}</div>
+                        <h4 className="ref-term">"{ref.term}"</h4>
+                        <p className="ref-def">{ref.definition}</p>
+                        <div className="ref-citation">
+                          <strong>Source:</strong> {ref.citation || ref.bibliography}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
       </section>
+
+      {/* Interactive Scholar Chatbot Sidebar */}
+      {!chatOpen && (
+        <button className="chat-trigger-btn" onClick={() => { setChatOpen(true); setChatMinimized(false); }}>
+          💬 Ask Scholar
+        </button>
+      )}
+
+      <div className={`scholar-chatbot-sidebar ${chatOpen ? 'open' : ''} ${chatMinimized ? 'minimized' : ''}`}>
+        <div 
+          className="chat-sidebar-header" 
+          onClick={chatMinimized ? () => setChatMinimized(false) : undefined}
+          style={chatMinimized ? { cursor: 'pointer' } : {}}
+        >
+          <h3>🏺 Scholar Assistant</h3>
+          <div className="chat-header-actions" onClick={(e) => e.stopPropagation()}>
+            {chatMinimized ? (
+              <button 
+                type="button"
+                className="chat-header-action-btn restore" 
+                onClick={() => setChatMinimized(false)}
+                title="Restore"
+              >
+                🗖
+              </button>
+            ) : (
+              <button 
+                type="button"
+                className="chat-header-action-btn minimize" 
+                onClick={() => setChatMinimized(true)}
+                title="Minimize"
+              >
+                🗕
+              </button>
+            )}
+            <button 
+              type="button"
+              className="chat-header-action-btn close" 
+              onClick={() => {
+                setChatOpen(false);
+                setChatMinimized(false);
+              }}
+              title="Close"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+        <div className="chat-sidebar-messages">
+          {chatMessages.map((msg, idx) => (
+            <div key={idx} className={`chat-bubble-wrapper ${msg.role}`}>
+              <div className="chat-bubble">
+                {msg.content}
+              </div>
+            </div>
+          ))}
+          {chatLoading && (
+            <div className="chat-bubble-wrapper assistant">
+              <div className="chat-bubble loading">
+                <span className="dot"></span><span className="dot"></span><span className="dot"></span>
+              </div>
+            </div>
+          )}
+        </div>
+        <form className="chat-sidebar-input-area" onSubmit={handleSendMessage}>
+          <input 
+            type="text" 
+            placeholder="Ask a scholarly question..." 
+            value={chatInput} 
+            onChange={(e) => setChatInput(e.target.value)} 
+            disabled={chatLoading}
+          />
+          <button type="submit" disabled={chatLoading}>Send</button>
+        </form>
+      </div>
 
       <footer className="footer">
         <div className="container">

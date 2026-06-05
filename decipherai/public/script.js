@@ -1,3 +1,6 @@
+// API base URL — configurable at runtime via window.__API_URL__
+const API_URL = window.__API_URL__ || "http://localhost:5000";
+
 window.processImage = async function () {
   const fileInput = document.getElementById("fileInput");
   const file = fileInput.files[0];
@@ -11,7 +14,7 @@ window.processImage = async function () {
   document.getElementById("step1").classList.add("active");
 
   try {
-    const res = await fetch("http://localhost:5000/analyze", {
+    const res = await fetch(`${API_URL}/analyze`, {
       method: "POST",
       body: formData,
     });
