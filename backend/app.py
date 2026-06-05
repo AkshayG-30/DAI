@@ -50,7 +50,14 @@ from utils.gpu_diagnostics import log_gpu_info
 
 # Initialize Flask app
 app = Flask(__name__)
-CORS(app)
+
+# CORS — restrict origins in production via ALLOWED_ORIGINS env var
+# Example: ALLOWED_ORIGINS=https://your-frontend.vercel.app,https://custom-domain.com
+allowed_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:3000,http://localhost:5173,http://localhost:5000"
+)
+CORS(app, origins=allowed_origins.split(","))
 
 # Global components
 import threading
